@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LEGO Set Part Tracker</title>
+<style>
+  :root { --green:#2e7d32; --red:#c62828; --border:#ddd; }
+  * { box-sizing:border-box; }
+  body { font-family:-apple-system, system-ui, sans-serif; margin:0; background:#f5f5f5; color:#222; }
+  header { background:#d01012; color:#fff; padding:12px 16px; position:sticky; top:0; z-index:10; }
+  header form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  header input { padding:8px; border:none; border-radius:4px; font-size:15px; }
+  #setNum { width:120px; }
+  #apiKey { width:280px; }
+  button { padding:8px 14px; border:none; border-radius:4px; font-size:15px; cursor:pointer; background:#ffd500; color:#222; font-weight:600; }
+  button.secondary { background:#eee; font-weight:400; }
+  main { max-width:1000px; margin:0 auto; padding:16px; }
+  #status { padding:8px 0; min-height:1.5em; }
+  #status.error { color:var(--red); font-weight:600; }
+  #setHeader { display:flex; gap:16px; align-items:center; background:#fff; border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:12px; }
+  #setHeader img { max-height:90px; }
+  #totals { display:flex; gap:24px; flex-wrap:wrap; background:#fff; border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:12px; position:sticky; top:56px; z-index:9; font-size:15px; }
+  #totals .num { font-size:22px; font-weight:700; }
+  #totals .owned .num { color:var(--green); }
+  #totals .missing .num { color:var(--red); }
+  #toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  h2 { margin:20px 0 8px; font-size:18px; }
+  table { width:100%; border-collapse:collapse; background:#fff; border:1px solid var(--border); border-radius:8px; }
+  th, td { padding:6px 8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }
+  th { background:#fafafa; font-size:13px; }
+  td.imgcell { width:64px; }
+  td.imgcell img { width:56px; height:56px; object-fit:contain; cursor:zoom-in; }
+  tr.done { background:#e8f5e9; }
+  tr.done td { opacity:.75; }
+  .qtybtns { display:flex; align-items:center; gap:4px; }
+  .qtybtns button { width:38px; height:38px; font-size:20px; padding:0; background:#eee; }
+  .qtybtns input { width:52px; height:38px; text-align:center; font-size:16px; border:1px solid var(--border); border-radius:4px; }
+  td.missing { color:var(--red); font-weight:700; }
+  tr.done td.missing { color:var(--green); }
+  .muted { color:#888; font-size:12px; }
+  #zoom { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:center; justify-content:center; cursor:zoom-out; z-index:20; }
+  #zoom img { max-width:80vw; max-height:80vh; background:#fff; border-radius:8px; padding:16px; }
+</style>
+</head>
+<body>
+<header>
+  <form id="loadForm">
+    <input id="setNum" placeholder="Set # e.g. 75192" required>
+    <input id="apiKey" type="password" placeholder="Rebrickable API key">
+    <button type="submit">Load Set</button>
+    <button type="button" class="secondary" id="refreshBtn" title="Ignore cache, re-fetch from API">&#x21bb; Refresh</button>
+  </form>
+</header>
+<main>
+  <div id="status"></div>
+  <div id="setHeader" hidden></div>
+  <div id="totals" hidden></div>
+  <div id="toolbar" hidden>
+    <label><input type="checkbox" id="hideDone"> Hide completed</label>
+    <label>Sort: <select id="sortBy">
+      <option value="part">Part number</option>
+      <option value="color">Color</option>
+    </select></label>
+    <button class="secondary" id="exportJson">Export JSON</button>
+    <button class="secondary" id="exportCsv">Export CSV</button>
+    <button class="secondary" id="importBtn">Import JSON</button>
+    <input type="file" id="importFile" accept=".json,application/json" hidden>
+  </div>
+  <div id="sections"></div>
+</main>
+<div id="zoom"><img alt="part"></div>
+
+<script>
+'use strict';
+const API = 'https://rebrickable.com';
+const LS_STATE = 'legoTracker.state';
+const LS_KEY = 'legoTracker.apiKey';
+const $ = id => document.getElementById(id);
+
+let state = null; // {setNum, setInfo:{name,year,num_parts,img}, fetchedAt, parts:[{key,part_num,name,color_id,color_name,element_id,img,qty,section}], owned:{key:n}}
+
+// ---------- persistence ----------
+function save() { localStorage.setItem(LS_STATE, JSON.stringify(state)); }
+function restore() {
+  const raw = localStorage.getItem(LS_STATE);
+  if (!raw) return;
+  try { state = JSON.parse(raw); } catch { return; }
+  $('setNum').value = state.setNum;
+  render();
+  setStatus(`Restored saved progress for ${state.setNum} (fetched ${new Date(state.fetchedAt).toLocaleString()}).`);
+}
+
+function setStatus(msg, isError) {
+  $('status').textContent = msg;
+  $('status').className = isError ? 'error' : '';
+}
+
+// ---------- API ----------
+function normalizeSetNum(s) {
+  s = s.trim();
+  return /-\d+$/.test(s) ? s : s + '-1';
+}
+
+async function apiGet(url, key, attempt = 0) {
+  const res = await fetch(url, { headers: { Authorization: 'key ' + key } });
+  if (res.status === 429 && attempt < 3) {
+    const wait = (parseInt(res.headers.get('Retry-After')) || 2) * 1000;
+    setStatus(`Rate limited, retrying in ${wait / 1000}s...`);
+    await new Promise(r => setTimeout(r, wait));
+    return apiGet(url, key, attempt + 1);
+  }
+  if (res.status === 401 || res.status === 403) throw new Error('API key rejected (check your Rebrickable API key).');
+  if (res.status === 404) throw new Error('Set not found. Check the set number.');
+  if (!res.ok) throw new Error(`API error ${res.status}.`);
+  return res.json();
+}
+
+async function fetchSet(setNum, key) {
+  setStatus(`Fetching set ${setNum}...`);
+  const info = await apiGet(`${API}/api/v3/lego/sets/${setNum}/`, key);
+  const rows = [];
+  let url = `${API}/api/v3/lego/sets/${setNum}/parts/?inc_part_details=1&inc_minifig_parts=1&page_size=1000`;
+  while (url) {
+    const page = await apiGet(url, key);
+    rows.push(...page.results);
+    url = page.next;
+    if (url) { setStatus(`Fetching parts... ${rows.length}/${page.count}`); await new Promise(r => setTimeout(r, 1100)); }
+  }
+  // Aggregate duplicates by (part_num, color_id, is_spare, section); minifig rows carry a fig- set_num.
+  const agg = new Map();
+  for (const r of rows) {
+    const section = r.is_spare ? 'spare' : (String(r.set_num || '').startsWith('fig-') ? 'minifig' : 'required');
+    const k = `${r.part.part_num}|${r.color.id}|${section}`;
+    const e = agg.get(k);
+    if (e) { e.qty += r.quantity; }
+    else agg.set(k, {
+      key: k, part_num: r.part.part_num, name: r.part.name,
+      color_id: r.color.id, color_name: r.color.name,
+      element_id: r.element_id || '', img: r.part.part_img_url || '',
+      qty: r.quantity, section
+    });
+  }
+  const order = { required: 0, minifig: 1, spare: 2 };
+  const parts = [...agg.values()].sort((a, b) =>
+    order[a.section] - order[b.section] || a.part_num.localeCompare(b.part_num, undefined, { numeric: true }) || a.color_name.localeCompare(b.color_name));
+  return {
+    setNum, fetchedAt: new Date().toISOString(),
+    setInfo: { name: info.name, year: info.year, num_parts: info.num_parts, img: info.set_img_url || '' },
+    parts, owned: {}
+  };
+}
+
+// ---------- rendering ----------
+const SECTIONS = [['required', 'Required Parts'], ['minifig', 'Minifig Parts'], ['spare', 'Spare Parts']];
+const LS_SORT = 'legoTracker.sortBy';
+const byPart = (a, b) => a.part_num.localeCompare(b.part_num, undefined, { numeric: true }) || a.color_name.localeCompare(b.color_name);
+function sortParts(parts) {
+  return $('sortBy').value === 'color'
+    ? parts.sort((a, b) => a.color_name.localeCompare(b.color_name) || byPart(a, b))
+    : parts.sort(byPart);
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function render() {
+  const si = state.setInfo;
+  $('setHeader').hidden = false;
+  $('setHeader').innerHTML =
+    (si.img ? `<img src="${esc(si.img)}" alt="set">` : '') +
+    `<div><strong>${esc(state.setNum)} — ${esc(si.name)}</strong> (${si.year})<br>
+     <span class="muted">Rebrickable reports ${si.num_parts} parts (required, excl. spares/minifigs may vary)</span></div>`;
+  $('toolbar').hidden = false;
+  $('totals').hidden = false;
+
+  let html = '';
+  for (const [sec, title] of SECTIONS) {
+    const parts = sortParts(state.parts.filter(p => p.section === sec));
+    if (!parts.length) continue;
+    html += `<h2>${title} <span class="muted" id="hdr-${sec}"></span></h2>
+      <table><thead><tr><th>Photo</th><th>Part #</th><th>Name</th><th>Color</th><th>Element</th>
+      <th>Needed</th><th>Owned</th><th>Missing</th></tr></thead><tbody>`;
+    for (const p of parts) {
+      html += `<tr data-key="${esc(p.key)}">
+        <td class="imgcell">${p.img ? `<img loading="lazy" src="${esc(p.img)}" alt="">` : '<span class="muted">no img</span>'}</td>
+        <td>${esc(p.part_num)}</td><td>${esc(p.name)}</td><td>${esc(p.color_name)}</td>
+        <td class="muted">${esc(p.element_id)}</td><td class="needed">${p.qty}</td>
+        <td><div class="qtybtns">
+          <button type="button" data-d="-1" aria-label="minus">−</button>
+          <input type="number" min="0" max="${p.qty}" value="0">
+          <button type="button" data-d="1" aria-label="plus">+</button>
+        </div></td>
+        <td class="missing"></td></tr>`;
+    }
+    html += '</tbody></table>';
+  }
+  $('sections').innerHTML = html;
+  for (const p of state.parts) updateRow(p.key);
+}
+
+function partByKey(k) { return state.parts.find(p => p.key === k); }
+
+function updateRow(key) {
+  const tr = document.querySelector(`tr[data-key="${CSS.escape(key)}"]`);
+  if (!tr) return;
+  const p = partByKey(key), owned = state.owned[key] || 0;
+  tr.querySelector('input').value = owned;
+  tr.querySelector('.missing').textContent = Math.max(0, p.qty - owned);
+  tr.classList.toggle('done', owned >= p.qty);
+  tr.hidden = $('hideDone').checked && owned >= p.qty;
+  updateTotals();
+}
+
+function updateTotals() {
+  let need = 0, own = 0;
+  const per = {};
+  for (const p of state.parts) {
+    const o = Math.min(state.owned[p.key] || 0, p.qty);
+    (per[p.section] ??= { need: 0, own: 0, lines: 0, done: 0 });
+    per[p.section].need += p.qty; per[p.section].own += o;
+    per[p.section].lines++; if (o >= p.qty) per[p.section].done++;
+    if (p.section !== 'spare') { need += p.qty; own += o; }
+  }
+  $('totals').innerHTML =
+    `<div class="owned"><div class="num">${own} / ${need}</div>pieces owned (excl. spares)</div>
+     <div class="missing"><div class="num">${need - own}</div>pieces missing</div>`;
+  for (const [sec] of SECTIONS) {
+    const h = $('hdr-' + sec);
+    if (h && per[sec]) h.textContent = `— ${per[sec].done}/${per[sec].lines} lines complete, ${per[sec].need - per[sec].own} pieces missing`;
+  }
+}
+
+function setOwned(key, val) {
+  const p = partByKey(key);
+  state.owned[key] = Math.max(0, Math.min(p.qty, val | 0));
+  save();
+  updateRow(key);
+}
+
+// ---------- import / export ----------
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+const csvEsc = v => /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
+
+function exportCsv() {
+  const rows = [['section', 'part_num', 'name', 'color', 'element_id', 'needed', 'owned', 'missing']];
+  for (const p of state.parts) {
+    const o = state.owned[p.key] || 0;
+    rows.push([p.section, p.part_num, p.name, p.color_name, p.element_id, p.qty, o, Math.max(0, p.qty - o)]);
+  }
+  download(`lego-${state.setNum}.csv`, rows.map(r => r.map(csvEsc).join(',')).join('\n'), 'text/csv');
+}
+
+function importJson(file) {
+  file.text().then(t => {
+    const s = JSON.parse(t);
+    if (!s.setNum || !Array.isArray(s.parts) || typeof s.owned !== 'object') throw new Error('bad shape');
+    state = s;
+    $('setNum').value = s.setNum;
+    save(); render();
+    setStatus(`Imported ${s.setNum}.`);
+  }).catch(() => setStatus('Import failed: not a valid export file.', true));
+}
+
+// ---------- events ----------
+async function load(force) {
+  const key = $('apiKey').value.trim();
+  if (!key) { setStatus('Enter your Rebrickable API key (free: rebrickable.com → account settings → API).', true); return; }
+  localStorage.setItem(LS_KEY, key);
+  const setNum = normalizeSetNum($('setNum').value);
+  if (!force && state && state.setNum === setNum) { render(); setStatus(`Using saved data for ${setNum}. Use ↻ Refresh to re-fetch.`); return; }
+  if (state && state.setNum !== setNum && Object.values(state.owned).some(v => v > 0)
+      && !confirm(`This replaces your in-progress work on ${state.setNum}. Export it first if you want to keep it. Continue?`)) return;
+  try {
+    const owned = (force && state && state.setNum === setNum) ? state.owned : {};
+    state = await fetchSet(setNum, key);
+    state.owned = owned; // refresh keeps progress
+    save(); render();
+    setStatus(`Loaded ${state.parts.length} part lines for ${setNum}.`);
+  } catch (e) { setStatus(e.message, true); }
+}
+
+$('loadForm').addEventListener('submit', e => { e.preventDefault(); load(false); });
+$('refreshBtn').addEventListener('click', () => load(true));
+$('hideDone').addEventListener('change', () => state && state.parts.forEach(p => updateRow(p.key)));
+$('sortBy').addEventListener('change', () => { localStorage.setItem(LS_SORT, $('sortBy').value); if (state) render(); });
+$('exportJson').addEventListener('click', () => download(`lego-${state.setNum}.json`, JSON.stringify(state, null, 2), 'application/json'));
+$('exportCsv').addEventListener('click', exportCsv);
+$('importBtn').addEventListener('click', () => $('importFile').click());
+$('importFile').addEventListener('change', e => { if (e.target.files[0]) importJson(e.target.files[0]); e.target.value = ''; });
+
+$('sections').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-key]');
+  if (!tr) return;
+  const key = tr.dataset.key;
+  const btn = e.target.closest('button[data-d]');
+  if (btn) setOwned(key, (state.owned[key] || 0) + Number(btn.dataset.d));
+  else if (e.target.matches('td.imgcell img')) { $('zoom').querySelector('img').src = e.target.src; $('zoom').style.display = 'flex'; }
+});
+$('sections').addEventListener('change', e => {
+  const tr = e.target.closest('tr[data-key]');
+  if (tr && e.target.matches('input[type=number]')) setOwned(tr.dataset.key, Number(e.target.value));
+});
+$('zoom').addEventListener('click', () => $('zoom').style.display = 'none');
+
+$('apiKey').value = localStorage.getItem(LS_KEY) || '';
+$('sortBy').value = localStorage.getItem(LS_SORT) || 'part';
+restore();
+</script>
+</body>
+</html>
